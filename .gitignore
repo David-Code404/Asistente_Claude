@@ -1,0 +1,6 @@
+gemini_key.txt
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
