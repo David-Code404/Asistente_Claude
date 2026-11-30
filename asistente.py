@@ -68,7 +68,6 @@ def pedir_gemini(texto, claves, historial=None):
         "generationConfig": {
             "temperature": 0.0,
             "maxOutputTokens": 300,
-            "thinkingConfig": {"thinkingBudget": 0},
         },
     }).encode()
 
@@ -78,7 +77,7 @@ def pedir_gemini(texto, claves, historial=None):
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={clave}"
             req = urllib.request.Request(url, cuerpo, {"Content-Type": "application/json"})
             try:
-                with urllib.request.urlopen(req, timeout=60) as r:
+                with urllib.request.urlopen(req, timeout=25) as r:
                     datos = json.loads(r.read())
                 respuesta = datos["candidates"][0]["content"]["parts"][0]["text"]
                 historial.append({"role": "user", "parts": [{"text": texto}]})
@@ -88,12 +87,17 @@ def pedir_gemini(texto, claves, historial=None):
             except urllib.error.HTTPError as e:
                 cuerpo_error = e.read().decode(errors="replace")
                 ultimo_error = e
+                log(f"HTTP {e.code} con modelo {modelo}: {cuerpo_error[:200]}")
                 if e.code == 503:
                     continue  # modelo saturado, probar el siguiente modelo con la misma clave
                 if e.code in (429, 403) or (e.code == 400 and "API_KEY_INVALID" in cuerpo_error):
                     log(f"clave agotada/invalida/sin permiso ({e.code}), probando siguiente clave")
                     break  # pasar a la siguiente clave
-                raise
+                continue  # otro error (p.ej. 400 de argumento invalido): probar el siguiente modelo
+            except (TimeoutError, urllib.error.URLError, OSError) as e:
+                ultimo_error = e
+                log(f"error de red con modelo {modelo}: {e!r}, probando siguiente modelo")
+                continue  # fallo de red/timeout: probar el siguiente modelo con la misma clave
     raise ultimo_error
 
 CONTEXTO_SEGURIDAD = (
@@ -210,9 +214,16 @@ CONTEXTO_SEGURIDAD = (
 
 SISTEMA = (
     "Eres un asistente de resolución directa. Analiza la pregunta leída por OCR. "
-    "Si la pregunta es de opción múltiple con una sola respuesta correcta, devuelve ÚNICAMENTE esa letra "
-    "(por ejemplo: 'b'). Si de verdad tiene varias opciones correctas (no solo una que parece más completa), "
+    "Si la pregunta es de opción múltiple y las opciones tienen letras visibles (a, b, c, d...), devuelve ÚNICAMENTE "
+    "esa letra (por ejemplo: 'b'). Si de verdad tiene varias opciones correctas (no solo una que parece más completa), "
     "devuelve todas esas letras separadas por coma (por ejemplo: 'a, c'), sin inventar opciones adicionales que no apliquen. "
+    "Si la pregunta es de opción múltiple pero las opciones NO tienen letras (son solo texto sin inciso, como en formularios "
+    "con botones de radio), identifica cuál opción es la correcta y responde ÚNICAMENTE con un fragmento EXACTO (copiado "
+    "tal cual, sin resumir ni parafrasear) del texto de esa opción, EMPEZANDO DESDE EL INICIO de la opción. Usa el fragmento "
+    "más corto posible, pero que sea suficiente para distinguirla de las demás opciones: si varias opciones empiezan igual "
+    "(por ejemplo todas con 'C/N' o todas con 'El juez...'), alarga el fragmento lo necesario hasta el primer punto donde "
+    "esa opción ya se diferencia claramente de las otras. Nunca des solo la parte inicial repetida que comparten varias "
+    "opciones. "
     "Si es una pregunta abierta o de completar, da la respuesta directa, precisa y muy corta en una sola línea. "
     "No des explicaciones largas ni rodeos; ve directo al resultado exacto.\n\n"
     + CONTEXTO_SEGURIDAD
@@ -238,11 +249,11 @@ def limpiar_respuesta(txt):
                 letras.append(l)
         return ", ".join(letras)
 
-    return fin[:100]
+    return fin[:60]
 
 
-ANCHO_MIN, ALTO_MIN = 120, 52
-ANCHO_MAX, ALTO_MAX = 300, 120
+ANCHO_MIN, ALTO_MIN = 90, 48
+ANCHO_MAX, ALTO_MAX = 190, 70
 MARGEN = 10
 TRANSPARENCIA = 0.30
 AUTOCIERRE_S = 40
@@ -324,7 +335,7 @@ class App:
         p = tk.Toplevel(self.root)
         p.overrideredirect(True)
         p.attributes("-topmost", True)
-        p.configure(bg="#2b2b2b")
+        p.configure(bg="#000000")
         p.attributes("-alpha", TRANSPARENCIA)
         self.pop = p
         self.tamano(ANCHO_MIN, ALTO_MIN)
@@ -336,9 +347,10 @@ class App:
         cerrar.bind("<Button-1>", lambda e: eventos.put(("salir", None)))
 
         self.texto = tk.Text(
-            p, wrap="word", bg="#2b2b2b", fg="#f0f0f0", relief="flat",
-            font=("Segoe UI", 14, "bold"), padx=8, pady=2, state="disabled", height=1,
+            p, wrap="none", bg="#000000", fg="#ffffff", relief="flat",
+            font=("Segoe UI", 11, "bold"), padx=6, pady=2, state="disabled", height=1,
         )
+        self.texto.tag_configure("centrado", justify="center")
         self.texto.pack(fill="both", expand=True)
         for w in (barra, self.texto, p):
             w.bind("<ButtonPress-1>", self.empezar_arrastre)
@@ -394,18 +406,17 @@ class App:
         if not agregar:
             self.texto.delete("1.0", "end")
         self.texto.insert("end", txt)
+        self.texto.tag_add("centrado", "1.0", "end")
         self.texto.see("end")
         self.texto.config(state="disabled")
         total = len(self.texto.get("1.0", "end").strip())
         if total <= 14:
             self.tamano(ANCHO_MIN, ALTO_MIN)
         else:
-            self.tamano(ANCHO_MAX, ALTO_MAX)
+            self.tamano(ANCHO_MAX, ALTO_MIN)
 
     def programar_cierre(self):
-        if self.cierre_id:
-            self.root.after_cancel(self.cierre_id)
-        self.cierre_id = self.root.after(AUTOCIERRE_S * 1000, self.cerrar_popup)
+        pass  # la ventanita ya no se cierra sola; solo con la X o Escape
 
     def al_pulsar_atajo(self):
         log("atajo pulsado")
